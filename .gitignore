@@ -1,0 +1,13 @@
+build/
+build-*/
+cmake-build-*/
+.idea/
+.vs/
+App/engine/
+App/dll/
+App/*.exe
+App/*.pdb
+App/*.ilk
+App/R3CppReport*.txt
+App/R3CppBenchmarkHistory*.txt
+App/AS_DEBUG/
