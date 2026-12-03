@@ -8,8 +8,8 @@ namespace Sample
 	{
 		// Turn the inputs into "where to go", then take the first one.
 		co_return co_await R3::Observable<>::Merge(
-			Scene().input.Submit().Select([](R3::Unit) { return SceneResult::Ingame; }),
-			Scene().input.Cancel().Select([](R3::Unit) { return SceneResult::Quit; })).FirstAsync(cancellationToken);
+			Scene().input.Submit().Select([](auto) { return SceneResult::Ingame; }),
+			Scene().input.Cancel().Select([](auto) { return SceneResult::Quit; })).FirstAsync(cancellationToken);
 	}
 
 	void TitleLoop::Draw() const

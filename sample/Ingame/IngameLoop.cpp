@@ -2,63 +2,48 @@
 
 namespace Sample
 {
-	// ---- Flow: the scene, top to bottom ----
-
 	R3::UniTask<SceneResult> IngameLoop::OnRunAsync(R3::CancellationToken cancellationToken)
 	{
-		// 1) Connections that run for the whole scene. Released when this function returns.
-		R3::DisposableBag subscriptions;
-		Connect(subscriptions);
+		// ---- Cycles for the whole scene: one line = stream -> what to do. Released when this function returns ----
+		R3::DisposableBag whileRunning;
+		const auto notAsking = [this](auto) { return !m_popup.IsOpen(); }; // while the popup asks, Submit is its "Yes"
 
-		// 2) Play until the goal, or quit from the pause popup. The first to finish wins and the other is canceled
-		//    (after clearing, Esc no longer opens the popup).
+		// Counter: Submit -> +1 -> the number pops
+		Scene().input.Submit().Where(notAsking).Subscribe([this] { m_counter.Add(); }).AddTo(whileRunning);
+		m_counter.Scored().Subscribe([this](int score) { m_counterViewModel.OnScored(score); }).AddTo(whileRunning);
+		R3::Observable<>::EveryUpdate().Subscribe([this] { m_counterViewModel.Advance(Scene::DeltaTime()); }).AddTo(whileRunning);
+
+		// ---- Flow: top to bottom ----
+
+		// Play until the goal, or until "Yes" in the pause popup. The first one wins; the other is canceled.
 		const auto playing = R3::CancellationTokenSource::CreateLinkedTokenSource({ cancellationToken });
-		const int finished = (co_await R3::UniTask<>::WhenAny(std::vector<R3::UniTask<R3::Unit>>{
-			m_counter.Cleared().FirstAsync(playing.Token()),
-			WaitQuitAsync(playing.Token()),
-		})).first;
+		const PlayEnd end = (co_await R3::UniTask<>::WhenAny(std::vector{
+			m_counter.Cleared().Select([](auto) { return PlayEnd::Cleared; }).FirstAsync(playing.Token()),
+			WaitQuitAsync(playing.Token()), // Esc -> "Return to the title?" -> Yes = Quit
+		})).second;
 		playing.Cancel();
-		if (finished == 1)
+		if (end == PlayEnd::Quit)
 		{
-			co_return SceneResult::Title; // "Yes" in the pause popup
+			co_return SceneResult::Title;
 		}
 
-		// 3) Cleared: Submit -> title
-		m_cleared = true;
-		co_await Scene().input.Submit().FirstAsync(cancellationToken);
+		m_cleared = true;                                             // "Clear!"
+		co_await Scene().input.Submit().FirstAsync(cancellationToken); // Submit -> title
 		co_return SceneResult::Title;
 	}
 
-	// Esc -> "Return to the title?". Yes -> done. No -> wait for Esc again.
-	R3::UniTask<R3::Unit> IngameLoop::WaitQuitAsync(R3::CancellationToken cancellationToken)
+	// Esc -> "Return to the title?". Yes -> Quit. No -> wait for Esc again.
+	R3::UniTask<IngameLoop::PlayEnd> IngameLoop::WaitQuitAsync(R3::CancellationToken cancellationToken)
 	{
 		while (true)
 		{
 			co_await Scene().input.Pause().FirstAsync(cancellationToken);
 			if (co_await m_popup.AskAsync(Scene().input, U"Return to the title?", cancellationToken))
 			{
-				co_return R3::Unit::Default;
+				co_return PlayEnd::Quit;
 			}
 		}
 	}
-
-	// ---- Connections: input -> model -> view model ----
-
-	void IngameLoop::Connect(R3::DisposableBag& subscriptions)
-	{
-		Scene().input.Submit().Subscribe([this](R3::Unit) {
-			if (!m_popup.IsOpen()) // while the popup asks, Submit is its "Yes"
-			{
-				m_counter.Add();
-			}
-		}).AddTo(subscriptions);
-
-		m_counter.Scored().Subscribe([this](int score) { m_counterViewModel.OnScored(score); }).AddTo(subscriptions);
-
-		R3::Observable<>::EveryUpdate().Subscribe([this](R3::Unit) { m_counterViewModel.Advance(Scene::DeltaTime()); }).AddTo(subscriptions);
-	}
-
-	// ---- Drawing ----
 
 	void IngameLoop::Draw() const
 	{

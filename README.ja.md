@@ -8,9 +8,55 @@
 - **[R3Cpp](https://github.com/jungminna03/R3Cpp)** — Cysharp/R3 + UniTask の非同期モデルの C++ 版(リアクティブストリーム + `co_await`)
 - **[Siv3D](https://github.com/Siv3D/OpenSiv3D)**(OpenSiv3D 0.6.16)— C++ のゲームエンジン
 
+## 関数を 1 つ読めばシーン全体が見える
+
+要は読みやすさです。シーンの `OnRunAsync` を 1 つ開けば、そのシーンがすることが 2 つの部分にすべて入っています。
+
+- **上: サイクルの一覧** — シーンの間ずっと動くもの。1 行 = ストリーム 1 つとそこに登録した関数(「これが起きたら、これをする」)なので、
+  機能 1 つが回るサイクルをその行だけで切り分けて判断できます。
+- **下: 流れ** — 上から下へ。入力・時間・モデルのイベントを `co_await` で待ち、次に行く先を `co_return`。
+
+```cpp
+R3::UniTask<SceneResult> IngameLoop::OnRunAsync(R3::CancellationToken ct)
+{
+    // ---- シーンの間ずっと回るサイクル: 1 行 = ストリーム -> すること ----
+    R3::DisposableBag whileRunning;   // この関数が終わると一緒に解放
+    const auto notAsking = [this](auto) { return !m_popup.IsOpen(); };
+
+    // カウンター: Submit -> +1 -> 数字が弾む
+    Scene().input.Submit().Where(notAsking).Subscribe([this] { m_counter.Add(); }).AddTo(whileRunning);
+    m_counter.Scored().Subscribe([this](int score) { m_counterViewModel.OnScored(score); }).AddTo(whileRunning);
+    R3::Observable<>::EveryUpdate().Subscribe([this] { m_counterViewModel.Advance(Scene::DeltaTime()); }).AddTo(whileRunning);
+
+    // ---- 流れ: 上から下へ ----
+    // 目標に届くか、ポーズ画面で「はい」を押すまでプレイ。先に終わった方が勝ち、もう一方はキャンセル
+    const auto playing = R3::CancellationTokenSource::CreateLinkedTokenSource({ ct });
+    const PlayEnd end = (co_await R3::UniTask<>::WhenAny(std::vector{
+        m_counter.Cleared().Select([](auto) { return PlayEnd::Cleared; }).FirstAsync(playing.Token()),
+        WaitQuitAsync(playing.Token()),   // Esc -> 「タイトルに戻る?」 -> はい = Quit
+    })).second;
+    playing.Cancel();
+    if (end == PlayEnd::Quit) co_return SceneResult::Title;
+
+    m_cleared = true;                                 // "Clear!"
+    co_await Scene().input.Submit().FirstAsync(ct);   // Submit -> タイトル
+    co_return SceneResult::Title;
+}
+```
+
+Space を押すと何が起きるか? 行をたどるだけです。
+
+1. `Submit` の行: ポップアップが聞いている最中でなければ → `m_counter.Add()`(ルールそのものはモデル `Counter::Add` にある)
+2. モデルが `Scored` で知らせる → `Scored` の行 → ビューモデルが数字を弾ませる
+3. 目標に届くとモデルが `Cleared` で知らせる → 流れの `WhenAny` が起きる → "Clear!" → Submit → タイトル
+
+フレームワークはシーンの中で裏から呼ぶものがありません(オブジェクトごとの `Update`・`OnEnable`・`OnDestroy` はなし)。
+`CoreLoop::RunAsync` の段階を順に進め、描画用の `Draw()` を呼ぶだけです。だからシーンがすることは `OnRunAsync` にだけ書いてあります。
+
 ## あえて薄く
 
-フレームワークが決めるのは、どのゲームでも繰り返すもの、つまり**シーンとシーンの間**だけです。**シーンの中**で起きることは各ゲームに任せます。
+フレームワークが薄いのもこのためです。フレームワークが決めるのは、どのゲームでも繰り返すもの、つまり**シーンとシーンの間**だけです。
+**シーンの中**で起きることは各ゲームに任せ、その関数 1 つに書きます。
 
 | フレームワークが決める | ゲームが決める |
 | --- | --- |
@@ -31,9 +77,9 @@ class TitleLoop final : public ExeFramework::CoreLoop<SceneResult>   // 2. シ�
 {
     R3::UniTask<SceneResult> OnRunAsync(R3::CancellationToken ct) override
     {
-        co_return co_await R3::Observable<>::Merge(      //    シーンの流れを上から下へ
-            Scene().input.Submit().Select([](R3::Unit) { return SceneResult::Ingame; }),
-            Scene().input.Cancel().Select([](R3::Unit) { return SceneResult::Quit; })).FirstAsync(ct);
+        co_return co_await R3::Observable<>::Merge(      //    Submit -> インゲーム、Cancel -> 終了: 先に押された方
+            Scene().input.Submit().Select([](auto) { return SceneResult::Ingame; }),
+            Scene().input.Cancel().Select([](auto) { return SceneResult::Quit; })).FirstAsync(ct);
     }
 };
 
@@ -60,39 +106,23 @@ void Main()                                                // 4. 実行
 }
 ```
 
+1 段上でも同じ読みやすさです。`MetaGame::RunAsync` 1 つがゲーム全体のシーンの順番で、`CoreLoop::RunAsync` 1 つがすべてのシーンが通る過程です。
+
 入力の保証(exe-unity-framework と同じ): 購読したそのフレームの入力は捨てます(1 回の入力が 2 回処理されない)。
 シーンが終わると、すべての入力ストリームがキャンセルで終わります(残った購読が解放される)。
 
 ## シーンの中(推奨)
 
-- **機能 1 つ = Model / ViewModel / View** — ルール / 見せるものと演出 / 描画(`sample/Ingame/Counter/`)
-- **コアループに残すのは 2 つだけ:**
-  - `OnRunAsync` の**流れ**: 入力・時間・モデルのイベントを `co_await` で待ち、結果を `co_return`
-  - **接続**(入力 → モデル → ビューモデル): 関数内のローカル `R3::DisposableBag` に入れる → `OnRunAsync` が終わると一緒に解放
+- **機能 1 つ = Model / ViewModel / View** — ルール / 見せるものと演出 / 描画(`sample/Ingame/Counter/`)。
+  モデルは入力も描画も知らず、起きたことをストリーム(`Scored`・`Cleared`)で知らせます。
+- **`OnRunAsync` がシーンの start です:** 上にサイクルの一覧、下に流れ。ここではつなぐだけで、ロジックは機能の側に置きます。
+- **1 行 = サイクル 1 つ:** `ストリーム.Where(条件).Subscribe(すること)`。条件はハンドラ内の `if` ではなく `Where` に入れ、
+  その行が「いつ・どんなときだけ・何を」と読めるようにします。
+- **一覧が長くなったら**機能ごとに空行とコメントでまとめます。別の関数に出しません: 分けた瞬間に「関数 1 つでシーン全体が見える」が消えます。
 - **2 つを同時に待つとき**(プレイ vs ポーズ画面からやめる): `UniTask<>::WhenAny` + リンクした
-  `CancellationTokenSource` で負けた方を止める
+  `CancellationTokenSource` で負けた方を止めます。両方が値(enum)を返すようにし、番号ではなくその値で分岐します。
 
-```cpp
-R3::UniTask<SceneResult> IngameLoop::OnRunAsync(R3::CancellationToken ct)
-{
-    R3::DisposableBag subscriptions;   // シーンの間ずっと動く接続
-    Connect(subscriptions);
-
-    const auto playing = R3::CancellationTokenSource::CreateLinkedTokenSource({ ct });
-    const int finished = (co_await R3::UniTask<>::WhenAny(std::vector<R3::UniTask<R3::Unit>>{
-        m_counter.Cleared().FirstAsync(playing.Token()),   // 目標達成
-        WaitQuitAsync(playing.Token()),                    // Esc → 「タイトルに戻る?」 → はい
-    })).first;
-    playing.Cancel();
-    if (finished == 1) co_return SceneResult::Title;
-
-    m_cleared = true;
-    co_await Scene().input.Submit().FirstAsync(ct);
-    co_return SceneResult::Title;
-}
-```
-
-新しい機能 = 新しいフォルダ 1 つ + `Connect` / `Draw` に数行。コアループが重くなったら、たいてい Model / ViewModel / View を持たない機能があるということです。
+新しい機能 = 新しいフォルダ 1 つ + `OnRunAsync` の上と `Draw` に数行。コアループが重くなったら、たいてい Model / ViewModel / View を持たない機能があるということです。
 
 ## 中身
 

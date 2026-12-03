@@ -8,9 +8,55 @@
 - **[R3Cpp](https://github.com/jungminna03/R3Cpp)** — Cysharp/R3 + UniTask 비동기 모델의 C++판 (리액티브 스트림 + `co_await`)
 - **[Siv3D](https://github.com/Siv3D/OpenSiv3D)** (OpenSiv3D 0.6.16) — C++ 게임 엔진
 
+## 함수 하나를 읽으면 씬 전체가 보임
+
+핵심은 가독성입니다. 씬의 `OnRunAsync` 하나를 열면 그 씬이 하는 일이 전부 두 부분으로 들어 있습니다.
+
+- **위: 주기 목록** — 씬 내내 도는 것들. 한 줄 = 스트림 하나와 거기 등록한 함수 ("이게 일어나면 이걸 한다")라서,
+  기능 하나가 도는 주기를 그 줄만 보고 따로 판단할 수 있습니다.
+- **아래: 흐름** — 위에서 아래로. 입력 · 시간 · 모델 이벤트를 `co_await`로 기다리고, 다음에 갈 곳을 `co_return`.
+
+```cpp
+R3::UniTask<SceneResult> IngameLoop::OnRunAsync(R3::CancellationToken ct)
+{
+    // ---- 씬 내내 도는 주기: 한 줄 = 스트림 -> 할 일 ----
+    R3::DisposableBag whileRunning;   // 이 함수가 끝나면 같이 풀림
+    const auto notAsking = [this](auto) { return !m_popup.IsOpen(); };
+
+    // 카운터: Submit -> +1 -> 숫자가 튐
+    Scene().input.Submit().Where(notAsking).Subscribe([this] { m_counter.Add(); }).AddTo(whileRunning);
+    m_counter.Scored().Subscribe([this](int score) { m_counterViewModel.OnScored(score); }).AddTo(whileRunning);
+    R3::Observable<>::EveryUpdate().Subscribe([this] { m_counterViewModel.Advance(Scene::DeltaTime()); }).AddTo(whileRunning);
+
+    // ---- 흐름: 위에서 아래로 ----
+    // 목표에 닿거나, 일시 정지 창에서 "예"를 누를 때까지 플레이. 먼저 끝난 쪽이 이기고 다른 쪽은 취소
+    const auto playing = R3::CancellationTokenSource::CreateLinkedTokenSource({ ct });
+    const PlayEnd end = (co_await R3::UniTask<>::WhenAny(std::vector{
+        m_counter.Cleared().Select([](auto) { return PlayEnd::Cleared; }).FirstAsync(playing.Token()),
+        WaitQuitAsync(playing.Token()),   // Esc -> "타이틀로?" -> 예 = Quit
+    })).second;
+    playing.Cancel();
+    if (end == PlayEnd::Quit) co_return SceneResult::Title;
+
+    m_cleared = true;                                 // "Clear!"
+    co_await Scene().input.Submit().FirstAsync(ct);   // Submit -> 타이틀
+    co_return SceneResult::Title;
+}
+```
+
+Space를 누르면 무슨 일이 일어날까요? 줄을 따라가면 됩니다.
+
+1. `Submit` 줄: 팝업이 묻는 중이 아니면 → `m_counter.Add()` (규칙 자체는 모델 `Counter::Add`에 있음)
+2. 모델이 `Scored`로 알림 → `Scored` 줄 → 뷰모델이 숫자를 튀게 함
+3. 목표에 닿으면 모델이 `Cleared`로 알림 → 흐름의 `WhenAny`가 깨어남 → "Clear!" → Submit → 타이틀
+
+프레임워크는 씬 안에서 몰래 부르는 것이 없습니다 (오브젝트마다 도는 `Update` · `OnEnable` · `OnDestroy` 없음).
+`CoreLoop::RunAsync`의 단계를 차례대로 돌리고, 그리기용 `Draw()`만 부릅니다. 그래서 씬이 하는 일은 `OnRunAsync`에만 적혀 있습니다.
+
 ## 일부러 얇게
 
-프레임워크는 모든 게임에서 반복되는 것, 곧 **씬과 씬 사이**만 정합니다. **씬 안**에서 일어나는 일은 게임마다 맡깁니다.
+프레임워크가 얇은 것도 이 때문입니다. 프레임워크는 모든 게임에서 반복되는 것, 곧 **씬과 씬 사이**만 정합니다.
+**씬 안**에서 일어나는 일은 게임마다 맡기고, 그 함수 하나에 적습니다.
 
 | 프레임워크가 정함 | 게임이 정함 |
 | --- | --- |
@@ -31,9 +77,9 @@ class TitleLoop final : public ExeFramework::CoreLoop<SceneResult>   // 2. 씬�
 {
     R3::UniTask<SceneResult> OnRunAsync(R3::CancellationToken ct) override
     {
-        co_return co_await R3::Observable<>::Merge(      //    씬의 흐름을 위에서 아래로
-            Scene().input.Submit().Select([](R3::Unit) { return SceneResult::Ingame; }),
-            Scene().input.Cancel().Select([](R3::Unit) { return SceneResult::Quit; })).FirstAsync(ct);
+        co_return co_await R3::Observable<>::Merge(      //    Submit -> 인게임, Cancel -> 종료: 먼저 눌린 쪽
+            Scene().input.Submit().Select([](auto) { return SceneResult::Ingame; }),
+            Scene().input.Cancel().Select([](auto) { return SceneResult::Quit; })).FirstAsync(ct);
     }
 };
 
@@ -60,39 +106,23 @@ void Main()                                                // 4. 실행
 }
 ```
 
+한 단계 위에서도 같은 가독성입니다. `MetaGame::RunAsync` 하나가 게임 전체의 씬 순서이고, `CoreLoop::RunAsync` 하나가 모든 씬이 거치는 과정입니다.
+
 입력 보장 (exe-unity-framework와 같음): 구독한 그 프레임의 누름은 버립니다 (한 번 누른 것이 두 번 처리되지 않음).
 씬이 끝나면 모든 입력 스트림이 취소로 끝납니다 (남은 구독이 풀림).
 
 ## 씬 안 (권장)
 
-- **기능 하나 = Model / ViewModel / View** — 규칙 / 보여 줄 것과 연출 / 그리기 (`sample/Ingame/Counter/`)
-- **코어 루프에는 두 가지만 남깁니다:**
-  - `OnRunAsync`의 **흐름**: 입력 · 시간 · 모델 이벤트를 `co_await`로 기다리고, 결과를 `co_return`
-  - **연결** (입력 → 모델 → 뷰모델): 함수 안 지역 `R3::DisposableBag`에 넣음 → `OnRunAsync`가 끝나면 같이 풀림
+- **기능 하나 = Model / ViewModel / View** — 규칙 / 보여 줄 것과 연출 / 그리기 (`sample/Ingame/Counter/`).
+  모델은 입력도 그리기도 모르고, 일어난 일을 스트림(`Scored` · `Cleared`)으로 알립니다.
+- **`OnRunAsync`가 씬의 start입니다:** 위에 주기 목록, 아래에 흐름. 여기서는 잇기만 하고 로직은 기능 쪽에 둡니다.
+- **한 줄 = 주기 하나:** `스트림.Where(조건).Subscribe(할 일)`. 조건은 핸들러 안 `if`가 아니라 `Where`에 넣어서,
+  그 줄이 "언제 · 어떤 때만 · 무엇을"로 읽히게 합니다.
+- **목록이 길어지면** 기능별로 빈 줄과 주석으로 묶습니다. 다른 함수로 빼지 않습니다: 쪼개는 순간 "함수 하나에 씬 전체가 보임"이 사라집니다.
 - **두 가지를 동시에 기다릴 때** (플레이 vs 일시 정지 창에서 그만두기): `UniTask<>::WhenAny` + 연결된
-  `CancellationTokenSource`로 진 쪽을 멈춤
+  `CancellationTokenSource`로 진 쪽을 멈춥니다. 양쪽이 값(enum)을 돌려주게 하고, 순서 번호가 아니라 그 값으로 가릅니다.
 
-```cpp
-R3::UniTask<SceneResult> IngameLoop::OnRunAsync(R3::CancellationToken ct)
-{
-    R3::DisposableBag subscriptions;   // 씬 내내 도는 연결
-    Connect(subscriptions);
-
-    const auto playing = R3::CancellationTokenSource::CreateLinkedTokenSource({ ct });
-    const int finished = (co_await R3::UniTask<>::WhenAny(std::vector<R3::UniTask<R3::Unit>>{
-        m_counter.Cleared().FirstAsync(playing.Token()),   // 목표 달성
-        WaitQuitAsync(playing.Token()),                    // Esc → "타이틀로?" → 예
-    })).first;
-    playing.Cancel();
-    if (finished == 1) co_return SceneResult::Title;
-
-    m_cleared = true;
-    co_await Scene().input.Submit().FirstAsync(ct);
-    co_return SceneResult::Title;
-}
-```
-
-새 기능 = 새 폴더 하나 + `Connect` / `Draw`에 몇 줄. 코어 루프가 무거워졌다면 보통 Model / ViewModel / View를 갖지 못한 기능이 있다는 뜻입니다.
+새 기능 = 새 폴더 하나 + `OnRunAsync` 위쪽과 `Draw`에 몇 줄. 코어 루프가 무거워졌다면 보통 Model / ViewModel / View를 갖지 못한 기능이 있다는 뜻입니다.
 
 ## 들어 있는 것
 

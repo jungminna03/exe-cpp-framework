@@ -9,13 +9,17 @@ namespace ExeFramework
 	//   RunAsync: cover -> new SceneContext -> Construct -> PrepareAsync (behind the cover) -> uncover
 	//             -> OnRunAsync (the scene's flow) -> cover -> the SceneContext ends -> return the result
 	//
-	// Write the scene top to bottom in OnRunAsync: wait for input / time / events with co_await, co_return where to go.
+	// OnRunAsync is the scene's start: read it and you have the whole scene.
+	//   - top:    the cycles that run for the whole scene, one line each (stream -> what to do), in a local R3::DisposableBag
+	//   - bottom: the flow, top to bottom (wait for input / time / events with co_await, co_return where to go)
 	//   R3::UniTask<SceneResult> OnRunAsync(R3::CancellationToken ct) override
 	//   {
 	//       co_return co_await R3::Observable<>::Merge(
-	//           Scene().input.Submit().Select([](R3::Unit) { return SceneResult::Ingame; }),
-	//           Scene().input.Cancel().Select([](R3::Unit) { return SceneResult::Quit; })).FirstAsync(ct);
+	//           Scene().input.Submit().Select([](auto) { return SceneResult::Ingame; }),
+	//           Scene().input.Cancel().Select([](auto) { return SceneResult::Quit; })).FirstAsync(ct);
 	//   }
+	// The framework calls nothing else inside a scene (no per-object Update / OnEnable): besides the stages below it only
+	// calls Draw. So what a scene does is written in OnRunAsync and nowhere else.
 	//
 	// What happens inside a scene (its world, rules, UI) is the game's: the framework does not decide it.
 	// README "Inside a scene" shows the split this repository recommends.
